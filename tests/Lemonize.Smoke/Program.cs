@@ -621,6 +621,35 @@ await Check("documento d'identità: fronte e retro a grandezza reale su A4", asy
     }
     return [o];
 });
+await Check("documento d'identità su tavolo bianco: trovata la tessera, non tutta la foto", () =>
+{
+    // A phone photo (portrait, 9:16, about a card's proportions) of a card lying flat on a white glossy table that
+    // is lit unevenly. The front is light blue with a white strip; the back is almost as light as the table.
+    var card = new[] { new PointD(330, 860), new PointD(760, 870), new PointD(755, 1140), new PointD(325, 1130) };
+    var outputs = new List<string>();
+    foreach (var (name, fill) in new[] { ("card-white-front.jpg", "#A9CBE4"), ("card-white-back.jpg", "#C4CFD8") })
+    {
+        using var photo = new MagickImage(MagickColors.White, 1080, 1920);
+        using (var light = new MagickImage("gradient:#F4F4F2-#C9CAC8", 1080, 1920)) photo.Composite(light, CompositeOperator.Over);
+        new Drawables().FillColor(new MagickColor("#FFFFFF90")).Ellipse(700, 500, 260, 90, 0, 360).Draw(photo);
+        new Drawables().FillColor(new MagickColor("#00000030")).Polygon([.. card.Select(p => new PointD(p.X + 8, p.Y + 10))]).Draw(photo);
+        new Drawables().FillColor(new MagickColor(fill)).Polygon(card).Draw(photo);
+        new Drawables().FillColor(new MagickColor("#F2F4F5")).Rectangle(360, 1080, 720, 1100).Draw(photo);
+        new Drawables().FillColor(new MagickColor("#3A4A5A")).Rectangle(380, 920, 480, 1040).Draw(photo);
+        photo.Write(P(name), MagickFormat.Jpeg);
+
+        using var loaded = ScanEngine.LoadPhoto(P(name), 0);
+        var found = ScanEngine.DetectCard(loaded) ?? throw new Exception($"{name}: tessera non trovata");
+        for (var i = 0; i < 4; i++)
+            if (Math.Abs(found[i].X - card[i].X) > 25 || Math.Abs(found[i].Y - card[i].Y) > 25)
+                throw new Exception($"{name}, angolo {i}: ({found[i].X:0}, {found[i].Y:0}) invece di ({card[i].X}, {card[i].Y})");
+        outputs.Add(P(name));
+    }
+    // Nothing on the table: no card, rather than the whole photo.
+    using (var empty = new MagickImage("gradient:#F4F4F2-#C9CAC8", 1080, 1920))
+        if (ScanEngine.DetectCard(empty) is { } wrong) throw new Exception($"tessera trovata in un tavolo vuoto: {wrong[0]} – {wrong[2]}");
+    return Task.FromResult<IEnumerable<string>>(outputs);
+});
 await Check("due documenti d'identità: quattro facce in colonna su A4", async () =>
 {
     // The photos of the previous check: four sides, front and back of two documents.

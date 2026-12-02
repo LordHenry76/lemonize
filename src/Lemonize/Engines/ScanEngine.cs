@@ -365,11 +365,89 @@ public static class ScanEngine
     /// <summary>The sheet finder, kept only when what it found has a card's proportions.</summary>
     public static Point[]? DetectCard(MagickImage image)
     {
-        if (DetectSheet(image) is not { } corners) return null;
+        if (DetectCardByOutline(image) is { } outlined) return outlined;
+        // A light card on a dark table also stands out as a bright region, like a sheet. Not when that region is
+        // the whole photo: a white table filling a phone photo is about as long as a card.
+        if (DetectSheet(image) is not { } corners || !CardShaped(corners)) return null;
+        return Area(corners) < image.Width * (double)image.Height * 0.85 ? corners : null;
+    }
+
+    private static bool CardShaped(IReadOnlyList<Point> corners)
+    {
         var across = (Distance(corners[0], corners[1]) + Distance(corners[3], corners[2])) / 2;
         var down = (Distance(corners[0], corners[3]) + Distance(corners[1], corners[2])) / 2;
         var ratio = Math.Max(across, down) / Math.Max(1, Math.Min(across, down));
-        return Math.Abs(ratio - CardAspect) < 0.25 ? corners : null;
+        return Math.Abs(ratio - CardAspect) < 0.25;
+    }
+
+    /// <summary>
+    /// Finds the card by its edge, whatever the table's color: where color changes sharply the edge closes into a
+    /// card-shaped outline, which together with what it encloses fills the quadrilateral of its own corners. Gentle
+    /// light falloff and reflections on the table don't change sharply enough to count.
+    /// </summary>
+    private static Point[]? DetectCardByOutline(MagickImage image)
+    {
+        using var small = (MagickImage)image.Clone();
+        small.Resize(new MagickGeometry(500, 500));
+        small.Blur(0, 1);
+        int w = (int)small.Width, h = (int)small.Height;
+        using var pixels = small.GetPixels();
+        var rgb = pixels.ToByteArray(PixelMapping.RGB)!;
+
+        // The strongest change in any channel towards the right or downward neighbour.
+        var edge = new byte[w * h];
+        for (var y = 0; y < h - 1; y++)
+            for (var x = 0; x < w - 1; x++)
+            {
+                int p = y * w + x, strongest = 0;
+                for (var c = 0; c < 3; c++)
+                {
+                    int v = rgb[p * 3 + c], right = rgb[(p + 1) * 3 + c], below = rgb[(p + w) * 3 + c];
+                    strongest = Math.Max(strongest, Math.Abs(v - right) + Math.Abs(v - below));
+                }
+                edge[p] = (byte)Math.Min(255, strongest);
+            }
+
+        Point[]? best = null;
+        var bestArea = 0;
+        var total = w * h;
+        foreach (var threshold in new[] { 40, 28, 20, 14, 10, 7 })
+        {
+            var mask = new bool[total];
+            for (var i = 0; i < total; i++) mask[i] = edge[i] > threshold;
+            // Closing joins the outline where the edge fades (a white strip of the card against a white table).
+            const int close = 2;
+            for (var k = 0; k < close; k++) mask = Morph(mask, w, h, erode: false);
+            for (var k = 0; k < close; k++) mask = Morph(mask, w, h, erode: true);
+
+            foreach (var region in Regions(mask, w, h))
+            {
+                if (region.Count < 60) continue;
+                int tl = region[0], tr = tl, br = tl, bl = tl;
+                foreach (var p in region)
+                {
+                    int x = p % w, y = p / w;
+                    if (x + y < tl % w + tl / w) tl = p;
+                    if (x + y > br % w + br / w) br = p;
+                    if (x - y > tr % w - tr / w) tr = p;
+                    if (x - y < bl % w - bl / w) bl = p;
+                }
+                Point[] corners = [.. new[] { tl, tr, br, bl }.Select(p => new Point(p % w + 0.5, p / w + 0.5))];
+                var area = Area(corners);
+                if (area < total * 0.01 || area > total * 0.85) continue;
+                var solid = SolidArea(region, w, h);
+                if (solid / area > 0.9 && solid > bestArea && CardShaped(corners) && Plausible(corners))
+                {
+                    bestArea = solid;
+                    best = corners;
+                }
+            }
+            // The strictest threshold that closes the outline hugs the card best.
+            if (best is not null) break;
+        }
+        if (best is null) return null;
+        var scale = image.Width / (double)w;
+        return [.. best.Select(p => new Point(p.X * scale, p.Y * scale))];
     }
 
     /// <summary>A card-shaped rectangle in the middle of the photo, for when no card is found.</summary>
